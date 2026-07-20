@@ -57,7 +57,7 @@ def build_stock_feishu_message(raw: dict[str, Any], context: dict[str, Any] | No
     lines = [
         f"{name}｜{code}｜股票分析",
         f"数据日期：{_effective_daily_date(phase, today, raw) or '未知'}",
-        f"模型观点：{raw.get('operation_advice') or '观望'}",
+        f"模型观点：{_display_operation_advice(raw.get('operation_advice'))}",
         f"综合评分：{_number(raw.get('sentiment_score'))}",
         f"趋势判断：{_trend_label(raw.get('trend_prediction'))}",
     ]
@@ -71,11 +71,21 @@ def build_stock_feishu_message(raw: dict[str, Any], context: dict[str, Any] | No
     sources = _stock_sources(raw, enhanced)
     if sources:
         lines.append(f"数据来源：{'｜'.join(sources)}")
-    limitations = _stock_limitations(phase, raw)
+    completeness = _format_stock_completeness(enhanced)
+    if completeness:
+        lines.append(f"数据完整性：{completeness}")
+    limitations = _stock_limitations(phase, raw, enhanced)
     if limitations:
         lines.append(f"数据限制：{_format_limitations(limitations)}")
     lines.append(STOCK_DISCLAIMER)
     return "\n".join(lines)
+
+
+def build_stock_feishu_message_from_result(result: Any) -> str:
+    """Render a stock notification from an AnalysisResult without mutation."""
+    raw = result.to_dict() if callable(getattr(result, "to_dict", None)) else {}
+    context = getattr(result, "diagnostic_context_snapshot", None)
+    return build_stock_feishu_message(raw, context if isinstance(context, dict) else None)
 
 
 def build_us_macro_feishu_messages(
@@ -174,7 +184,7 @@ def _stock_sources(raw: dict[str, Any], enhanced: dict[str, Any]) -> list[str]:
     return sources
 
 
-def _stock_limitations(phase: dict[str, Any], raw: dict[str, Any]) -> list[str]:
+def _stock_limitations(phase: dict[str, Any], raw: dict[str, Any], enhanced: dict[str, Any]) -> list[str]:
     limits = phase.get("data_limitations") if isinstance(phase.get("data_limitations"), list) else []
     rendered: list[str] = []
     volume_quality_issue = False
@@ -193,9 +203,36 @@ def _stock_limitations(phase: dict[str, Any], raw: dict[str, Any]) -> list[str]:
             rendered.append(text)
     if volume_quality_issue:
         rendered.append("成交量数据存在异常，相关量价信号已从本次判断中降权或忽略")
-    if not raw.get("news_summary") or "暂无" in str(raw.get("news_summary")):
+    completeness = enhanced.get("data_completeness") if isinstance(enhanced.get("data_completeness"), dict) else {}
+    completeness_messages = {
+        ("日线行情", "缺失"): "日线行情缺失",
+        ("实时行情", "缺失"): "实时行情缺失",
+        ("技术指标", "部分"): "部分技术指标数据不完整",
+        ("筹码数据", "缺失"): "筹码数据缺失",
+        ("板块数据", "部分"): "板块数据部分不完整",
+        ("板块数据", "缺失"): "板块数据缺失",
+        ("新闻数据", "关闭"): "本次未启用新闻检索，结论主要基于行情与技术数据",
+        ("新闻数据", "缺失"): "当前未获取到可验证新闻",
+    }
+    for key, message in completeness_messages.items():
+        if completeness.get(key[0]) == key[1] and message not in rendered:
+            if key[0] == "新闻数据":
+                # 新闻开关/零结果会改变模型可使用的证据范围，优先展示。
+                rendered.insert(0, message)
+            else:
+                rendered.append(message)
+    if not completeness and (not raw.get("news_summary") or "暂无" in str(raw.get("news_summary"))):
         rendered.append("暂未获取到有效新闻")
     return rendered[:3]
+
+
+def _format_stock_completeness(enhanced: dict[str, Any]) -> str | None:
+    completeness = enhanced.get("data_completeness")
+    if not isinstance(completeness, dict):
+        return None
+    labels = ("日线行情", "实时行情", "技术指标", "筹码数据", "板块数据", "新闻数据")
+    items = [f"{label}{completeness[label]}" for label in labels if completeness.get(label)]
+    return "｜".join(items) or None
 
 
 def _format_macro_observation(item: Any) -> str:
@@ -257,7 +294,13 @@ def _same_provider(label: str, sources: list[str]) -> bool:
 
 
 def _contains_directive(text: str) -> bool:
-    return any(token in text for token in ("止损", "离场", "卖出", "减仓", "加仓", "建仓"))
+    return any(token in text for token in ("立即买入", "坚决卖出", "清仓", "止损", "离场", "必须加仓", "必须减仓"))
+
+
+def _display_operation_advice(value: Any) -> str:
+    """Keep stored advice untouched while removing imperative text from Feishu."""
+    text = str(value or "观望").strip()
+    return "观望（风险提示）" if _contains_directive(text) else text
 
 
 def _neutral_risk_condition(trend_prediction: Any) -> str:
