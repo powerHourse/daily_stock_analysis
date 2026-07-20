@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > For user-friendly release highlights, see the [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases) page.
 
 ## [Unreleased]
+- [新功能] 新增独立 A 股精选股票定时报告工作流：工作日北京时间 09:10、21:10 运行固定三只股票，复用现有交易日检查、单股飞书展示与通知链路；新闻检索关闭，不运行美国宏观报告。
 - [新功能] 新增默认关闭的美国宏观基础报告 CLI（`python3 main.py --us-macro`），独立采集 FRED 利率/国债与 Yahoo Finance 市场快照，规则结论和完整来源数据保存至既有 SQLite 报告历史；未配置 FRED Key 或单数据源失败时降级输出并标记缺口。
 - [改进] 美国宏观与个股飞书预览新增只读展示适配层：中文化标题、字段、单位与数据限制，合并政策利率区间并展示 2Y–10Y 利差；不改变采集、分析、评分、数据库或既有通知类型。
 - [改进] 飞书展示层移除直接交易指令，异常成交量仅以统一数据质量限制呈现；新增仅手动触发的美国宏观与精选股票验证工作流及运行 Artifact。
