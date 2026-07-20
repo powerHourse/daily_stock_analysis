@@ -1,0 +1,85 @@
+name: A股精选股票定时报告
+
+on:
+  schedule:
+    - cron: "10 1 * * 1-5"
+    - cron: "10 13 * * 1-5"
+  workflow_dispatch:
+
+concurrency:
+  group: stock-analysis-scheduled-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DATABASE_PATH: data/stock_analysis.db
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      LITELLM_MODEL: ${{ vars.LITELLM_MODEL }}
+      LLM_TEMPERATURE: "0"
+      FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+      FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+      FEISHU_WEBHOOK_KEYWORD: ${{ vars.FEISHU_WEBHOOK_KEYWORD }}
+      STOCK_NEWS_ENABLED: "false"
+      STOCKS: "600584,300255,000560"
+      USE_AI: "true"
+      SEND_NOTIFICATION: "true"
+      FORCE_RUN: "false"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Validate non-secret configuration
+        run: |
+          test -n "$LITELLM_MODEL" || { echo "LITELLM_MODEL repository variable is required"; exit 1; }
+          mkdir -p data logs reports artifacts
+          echo "Scheduled stock parameters: use_ai=$USE_AI, send_notification=$SEND_NOTIFICATION, force_run=$FORCE_RUN, enable_news=$STOCK_NEWS_ENABLED, stocks=$STOCKS"
+          echo "Secrets are present only as masked environment variables."
+
+      - name: Run scheduled selected stocks
+        shell: bash
+        run: |
+          set -euo pipefail
+          stock_args=(--stocks "$STOCKS" --no-market-review --single-notify)
+          python main.py "${stock_args[@]}" 2>&1 | tee logs/selected-stocks.log
+
+      - name: Prepare artifacts
+        if: always()
+        run: |
+          if [ -f "$DATABASE_PATH" ]; then cp "$DATABASE_PATH" artifacts/stock_analysis.db; fi
+          printf '%s\n' \
+            "use_ai=$USE_AI" \
+            "send_notification=$SEND_NOTIFICATION" \
+            "force_run=$FORCE_RUN" \
+            "enable_news=$STOCK_NEWS_ENABLED" \
+            "stocks=$STOCKS" > artifacts/run-summary.txt
+
+      - name: Upload reports, logs, and SQLite copy
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: stock-analysis-scheduled-${{ github.run_number }}
+          if-no-files-found: warn
+          path: |
+            reports/**/*.md
+            logs/selected-stocks.log
+            artifacts/run-summary.txt
+            artifacts/stock_analysis.db
