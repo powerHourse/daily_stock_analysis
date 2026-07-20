@@ -19,9 +19,9 @@ on:
         default: true
         type: boolean
       stocks:
-        description: 仅分析这些股票代码，逗号分隔
+        description: "仅分析股票代码，逗号分隔"
         required: true
-        default: 600584,300255,000560
+        default: "600584,300255,000560"
         type: string
 
 concurrency:
