@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -98,15 +98,19 @@ class TestPipelineSingleNotifyThreadSafety(unittest.TestCase):
             with result_lock:
                 results.append(result)
 
-        threads = [
-            threading.Thread(target=_worker, args=(code,), name=f"notify-{code}")
-            for code in ("000001", "600519")
-        ]
+        with patch(
+            "src.core.pipeline.build_stock_feishu_message_from_result",
+            side_effect=pipeline.notifier.generate_single_stock_report,
+        ):
+            threads = [
+                threading.Thread(target=_worker, args=(code,), name=f"notify-{code}")
+                for code in ("000001", "600519")
+            ]
 
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
 
         self.assertEqual(len(results), 2)
         self.assertTrue(all(result is not None for result in results))
