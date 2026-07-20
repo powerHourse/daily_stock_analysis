@@ -6,8 +6,10 @@ from src.services.feishu_report_display import (
     MACRO_DISCLAIMER,
     STOCK_DISCLAIMER,
     build_stock_feishu_message,
+    build_stock_feishu_message_from_result,
     build_us_macro_feishu_messages,
 )
+from src.analyzer import AnalysisResult
 
 
 def _macro_snapshot():
@@ -97,6 +99,41 @@ def test_stock_display_does_not_mutate_raw_result_or_context_snapshot():
 
     assert raw == raw_before
     assert context == context_before
+
+
+def test_stock_display_exposes_natural_completeness_without_internal_enums():
+    raw = {"name": "完整性标的", "code": "000004", "sentiment_score": 42, "trend_prediction": "震荡"}
+    context = {
+        "enhanced_context": {
+            "data_completeness": {
+                "日线行情": "完整", "实时行情": "完整", "技术指标": "部分",
+                "筹码数据": "缺失", "板块数据": "部分", "新闻数据": "关闭",
+            }
+        }
+    }
+    message = build_stock_feishu_message(raw, context)
+
+    assert "部分技术指标数据不完整" in message
+    assert "筹码数据缺失" in message
+    assert "板块数据部分" in message
+    assert "本次未启用新闻检索，结论主要基于行情与技术数据" in message
+    assert "partial" not in message and "unknown" not in message
+
+
+def test_stock_display_from_result_uses_saved_context_and_neutralizes_directive():
+    result = AnalysisResult(
+        code="600584", name="长电科技", sentiment_score=29, trend_prediction="看空",
+        operation_advice="坚决卖出", analysis_summary="测试", success=True,
+        dashboard={"phase_decision": {"watch_conditions": ["持仓者应止损离场"]}},
+    )
+    result.diagnostic_context_snapshot = {"enhanced_context": {"today": {"date": "2026-07-17"}}}
+
+    message = build_stock_feishu_message_from_result(result)
+
+    assert message.startswith("长电科技｜600584｜股票分析")
+    assert "止损" not in message and "离场" not in message and "坚决卖出" not in message
+    assert "模型观点：观望（风险提示）" in message
+    assert STOCK_DISCLAIMER in message
 
 
 def test_macro_display_uses_three_localized_titles_units_and_curve_basis_points():

@@ -78,6 +78,7 @@ from src.services.run_diagnostics import (
 )
 from src.services.decision_signal_extractor import extract_and_persist_from_analysis_result
 from src.services.decision_signal_summary import summarize_decision_signal
+from src.services.feishu_report_display import build_stock_feishu_message_from_result
 from src.enums import ReportType
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
 from src.core.trading_calendar import (
@@ -97,6 +98,11 @@ logger = logging.getLogger(__name__)
 # double-check 初始化 _single_stock_notify_lock 仍然线程安全。
 _SINGLE_STOCK_NOTIFY_LOCK_INIT_GUARD = threading.Lock()
 _DAILY_MARKET_CONTEXT_SERVICE_LOCK_INIT_GUARD = threading.Lock()
+STOCK_NEWS_DISABLED_CONTEXT = "本次未启用新闻检索，结论主要基于行情与技术数据。"
+STOCK_NEWS_ZERO_RESULT_CONTEXT = (
+    "新闻功能：已启用；有效新闻数量：0；新闻状态：获取失败或未发现有效内容。"
+    "当前未获取到可验证新闻，不得推断消息面催化、公告影响或机构观点。"
+)
 
 
 def _symbol_scope_lookup_values(code: str, market: str) -> List[str]:
@@ -237,23 +243,30 @@ class StockAnalysisPipeline:
         self._concept_rankings_cache_lock = threading.Lock()
         self._concept_rankings_cache: Dict[str, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
         
-        # 初始化搜索服务（可选，初始化失败不应阻断主分析流程）
-        try:
-            self.search_service = SearchService(
-                bocha_keys=self.config.bocha_api_keys,
-                tavily_keys=self.config.tavily_api_keys,
-                anspire_keys=self.config.anspire_api_keys,
-                brave_keys=self.config.brave_api_keys,
-                serpapi_keys=self.config.serpapi_keys,
-                minimax_keys=self.config.minimax_api_keys,
-                searxng_base_urls=self.config.searxng_base_urls,
-                searxng_public_instances_enabled=self.config.searxng_public_instances_enabled,
-                news_max_age_days=self.config.news_max_age_days,
-                news_strategy_profile=getattr(self.config, "news_strategy_profile", "short"),
-            )
-        except Exception as exc:
-            logger.warning("搜索服务初始化失败，将以无搜索模式运行: %s", exc, exc_info=True)
+        # 初始化搜索服务（可选，初始化失败不应阻断主分析流程）。
+        # STOCK_NEWS_ENABLED=false 用于可重复的股票工作流：不探测公共
+        # SearXNG，也不将历史新闻混入本次 AI 上下文。
+        self.stock_news_enabled = bool(getattr(self.config, "stock_news_enabled", True))
+        if self.stock_news_enabled:
+            try:
+                self.search_service = SearchService(
+                    bocha_keys=self.config.bocha_api_keys,
+                    tavily_keys=self.config.tavily_api_keys,
+                    anspire_keys=self.config.anspire_api_keys,
+                    brave_keys=self.config.brave_api_keys,
+                    serpapi_keys=self.config.serpapi_keys,
+                    minimax_keys=self.config.minimax_api_keys,
+                    searxng_base_urls=self.config.searxng_base_urls,
+                    searxng_public_instances_enabled=self.config.searxng_public_instances_enabled,
+                    news_max_age_days=self.config.news_max_age_days,
+                    news_strategy_profile=getattr(self.config, "news_strategy_profile", "short"),
+                )
+            except Exception as exc:
+                logger.warning("搜索服务初始化失败，将以无搜索模式运行: %s", exc, exc_info=True)
+                self.search_service = None
+        else:
             self.search_service = None
+            logger.info("新闻功能：已关闭；本次股票分析不会执行新闻检索")
         
         logger.info(f"调度器初始化完成，最大并发数: {self.max_workers}")
         logger.info("已启用技术分析引擎（均线/趋势/量价指标）")
@@ -266,7 +279,9 @@ class StockAnalysisPipeline:
             logger.info("筹码分布分析已启用")
         else:
             logger.info("筹码分布分析已禁用")
-        if self.search_service is None:
+        if not self.stock_news_enabled:
+            logger.info("新闻检索已关闭（STOCK_NEWS_ENABLED=false）")
+        elif self.search_service is None:
             logger.warning("搜索服务未启用（初始化失败或依赖缺失）")
         elif self.search_service.is_available:
             logger.info("搜索服务已启用")
@@ -566,15 +581,21 @@ class StockAnalysisPipeline:
                 )
 
             # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
+            news_enabled = bool(getattr(self, "stock_news_enabled", True))
             news_context = None
-            persisted_intelligence_context = self._load_persisted_intelligence_context(
-                code=code,
-                stock_name=stock_name,
-                market=market or "cn",
-            )
-            news_result_count: Optional[int] = None
-            self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
-            if self.search_service is not None and self.search_service.is_available:
+            persisted_intelligence_context = None
+            news_result_count: Optional[int] = 0 if not news_enabled else None
+            if not news_enabled:
+                news_context = STOCK_NEWS_DISABLED_CONTEXT
+                logger.info(f"{stock_name}({code}) 新闻功能：已关闭；有效新闻数量：0")
+            else:
+                persisted_intelligence_context = self._load_persisted_intelligence_context(
+                    code=code,
+                    stock_name=stock_name,
+                    market=market or "cn",
+                )
+                self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
+            if news_enabled and self.search_service is not None and self.search_service.is_available:
                 logger.info(f"{stock_name}({code}) 开始多维度情报搜索...")
 
                 # 使用多维度搜索（最多5次搜索）
@@ -609,8 +630,14 @@ class StockAnalysisPipeline:
                                 )
                     except Exception as e:
                         logger.warning(f"{stock_name}({code}) 保存新闻情报失败: {e}")
-            else:
+            elif news_enabled:
                 logger.info(f"{stock_name}({code}) 搜索服务不可用，跳过情报搜索")
+
+            if news_enabled and not news_result_count:
+                news_result_count = 0
+                no_news_context = STOCK_NEWS_ZERO_RESULT_CONTEXT
+                news_context = f"{news_context}\n\n{no_news_context}" if news_context else no_news_context
+                logger.info(f"{stock_name}({code}) 新闻功能：已启用；有效新闻数量：0")
 
             # Step 4.5: Social sentiment intelligence (US stocks only)
             if self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
@@ -662,6 +689,15 @@ class StockAnalysisPipeline:
                 portfolio_context=portfolio_context,
             )
             enhanced_context["market_phase_context"] = market_phase_context_dict
+            enhanced_context["data_completeness"] = self._build_stock_data_completeness(
+                context=context,
+                realtime_quote=realtime_quote,
+                chip_data=chip_data,
+                trend_result=trend_result,
+                fundamental_context=fundamental_context,
+                news_enabled=news_enabled,
+                news_result_count=news_result_count,
+            )
             self._attach_daily_market_context(
                 enhanced_context,
                 daily_market_context,
@@ -1073,6 +1109,31 @@ class StockAnalysisPipeline:
         )
 
         return enhanced
+
+    @staticmethod
+    def _build_stock_data_completeness(
+        *,
+        context: Dict[str, Any],
+        realtime_quote: Any,
+        chip_data: Optional[ChipDistribution],
+        trend_result: Optional[TrendAnalysisResult],
+        fundamental_context: Optional[Dict[str, Any]],
+        news_enabled: bool,
+        news_result_count: Optional[int],
+    ) -> Dict[str, str]:
+        """Return presentation-safe completeness states for one stock run."""
+        today = context.get("today") if isinstance(context.get("today"), dict) else {}
+        daily_complete = bool(today.get("date") and not context.get("data_missing"))
+        boards = fundamental_context.get("boards") if isinstance(fundamental_context, dict) else {}
+        board_status = boards.get("status") if isinstance(boards, dict) else None
+        return {
+            "日线行情": "完整" if daily_complete else "缺失",
+            "实时行情": "完整" if realtime_quote else "缺失",
+            "技术指标": "完整" if trend_result else "部分",
+            "筹码数据": "完整" if chip_data else "缺失",
+            "板块数据": "完整" if board_status == "ok" else "部分" if board_status == "partial" else "缺失",
+            "新闻数据": "关闭" if not news_enabled else "完整" if (news_result_count or 0) > 0 else "缺失",
+        }
 
     def _attach_belong_boards_to_fundamental_context(
         self,
@@ -3150,15 +3211,15 @@ class StockAnalysisPipeline:
 
         with notify_lock:
             try:
-                if report_type == ReportType.FULL:
+                if report_type == ReportType.SIMPLE:
+                    report_content = build_stock_feishu_message_from_result(result)
+                    logger.info(f"[{stock_code}] 使用飞书股票展示适配层")
+                elif report_type == ReportType.FULL:
                     report_content = self.notifier.generate_dashboard_report([result])
                     logger.info(f"[{stock_code}] 使用完整报告格式")
                 elif report_type == ReportType.BRIEF:
                     report_content = self.notifier.generate_brief_report([result])
                     logger.info(f"[{stock_code}] 使用简洁报告格式")
-                else:
-                    report_content = self.notifier.generate_single_stock_report(result)
-                    logger.info(f"[{stock_code}] 使用精简报告格式")
 
                 sent = self.notifier.send(
                     report_content,

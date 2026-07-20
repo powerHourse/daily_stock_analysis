@@ -124,7 +124,8 @@ class TestPipelineSingleStockNotify(unittest.TestCase):
             [threading.current_thread().name, threading.current_thread().name],
         )
         self.assertEqual(pipeline.notifier.max_inflight, 1)
-        self.assertCountEqual(pipeline.notifier.sent_reports, ["single:000001", "single:600519"])
+        self.assertEqual(len(pipeline.notifier.sent_reports), 2)
+        self.assertTrue(all("｜股票分析" in report for report in pipeline.notifier.sent_reports))
         self.assertCountEqual(pipeline.notifier.email_stock_codes, [["000001"], ["600519"]])
         pipeline._save_local_report.assert_called_once()
         pipeline._send_notifications.assert_called_once()
@@ -178,6 +179,43 @@ class TestPipelineSingleStockNotify(unittest.TestCase):
         self.assertEqual(kwargs["code"], "600519")
         self.assertEqual(kwargs["diagnostics"]["query_id"], "query-1")
         self.assertEqual(kwargs["diagnostics"]["notification_runs"][-1]["status"], "success")
+
+    def test_simple_single_stock_notification_uses_safe_feishu_display_adapter(self):
+        pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipeline.notifier = _TrackingNotifier()
+        result = _make_result("300255")
+        result.operation_advice = "坚决卖出"
+        result.dashboard = {"phase_decision": {"watch_conditions": ["立即止损离场"]}}
+        result.diagnostic_context_snapshot = {"enhanced_context": {"today": {"date": "2026-07-17"}}}
+
+        pipeline._send_single_stock_notification(result, ReportType.SIMPLE)
+
+        self.assertEqual(pipeline.notifier.send.call_count, 1)
+        rendered = pipeline.notifier.sent_reports[0]
+        self.assertIn("股票300255｜300255｜股票分析", rendered)
+        self.assertNotIn("止损", rendered)
+        self.assertNotIn("离场", rendered)
+        pipeline.notifier.generate_single_stock_report.assert_not_called()
+
+    def test_run_sends_exactly_three_safe_single_stock_messages_when_enabled(self):
+        pipeline = self._build_batch_pipeline()
+        codes = ["600584", "300255", "000560"]
+        pipeline.process_single_stock = MagicMock(side_effect=lambda code, **_: _make_result(code))
+
+        results = pipeline.run(stock_codes=codes, dry_run=False, send_notification=True)
+
+        self.assertEqual(len(results), 3)
+        self.assertEqual(pipeline.notifier.send.call_count, 3)
+        self.assertCountEqual(pipeline.notifier.email_stock_codes, [[code] for code in codes])
+        self.assertTrue(all("美国宏观市场晨报" not in report for report in pipeline.notifier.sent_reports))
+
+    def test_run_sends_no_message_when_notifications_are_disabled(self):
+        pipeline = self._build_batch_pipeline()
+        pipeline.process_single_stock = MagicMock(side_effect=lambda code, **_: _make_result(code))
+
+        pipeline.run(stock_codes=["600584", "300255", "000560"], dry_run=False, send_notification=False)
+
+        pipeline.notifier.send.assert_not_called()
 
     def test_send_notifications_patches_saved_diagnostics_when_push_is_skipped(self):
         pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
